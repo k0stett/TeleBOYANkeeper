@@ -1,0 +1,144 @@
+name: teleboyankeeper
+
+x-app: &app
+  build:
+    context: .
+    args:
+      VERSION: ${IMAGE_VERSION:-local}
+  image: teleboyankeeper:${IMAGE_VERSION:-local}
+  env_file:
+    - .env
+  restart: unless-stopped
+  init: true
+  read_only: true
+  user: "${PUID:-1000}:${PGID:-1000}"
+  tmpfs:
+    - /tmp:size=32m,mode=1777
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 128
+  environment:
+    REDIS_URL: redis://redis:6379/0
+    CONTENT_DIR: /data/content
+    TELEGRAM_SESSION_FILE: /data/session/user.json
+    GOMAXPROCS: "1"
+
+services:
+  redis:
+    image: redis:7.2.14-alpine3.21@sha256:dfa18828cbc07b3ae6a95ec7343f6c214fdee2d836197b4be8e9904420762cd8
+    restart: unless-stopped
+    command: ["redis-server", "/usr/local/etc/redis/redis.conf"]
+    volumes:
+      - ./deploy/redis.conf:/usr/local/etc/redis/redis.conf:ro
+      - ${REDIS_DATA_PATH:-./data/redis}:/data
+    healthcheck:
+      # Use the container's network address rather than loopback so protected-
+      # mode/network regressions cannot report a misleading healthy state.
+      test: ["CMD-SHELL", "redis-cli -h redis --raw ping | grep -qx PONG"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    mem_limit: 384m
+    cpus: 0.05
+    pids_limit: 128
+    security_opt:
+      - no-new-privileges:true
+
+  collector:
+    <<: *app
+    command: ["collector"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      CONTENT_DIR: /data/content
+      TELEGRAM_SESSION_FILE: /data/session/user.json
+      HEALTH_ADDR: :8080
+      GOMAXPROCS: "1"
+      GOMEMLIMIT: 160MiB
+    volumes:
+      - ${CONTENT_DATA_PATH:-./data/content}:/data/content
+      - ${SESSION_DATA_PATH:-./data/session}:/data/session
+    healthcheck:
+      test: ["CMD", "/app/teleboyankeeper", "healthcheck", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 25s
+      retries: 3
+      start_period: 90s
+    mem_limit: 224m
+    cpus: 0.20
+
+  analyzer:
+    <<: *app
+    command: ["analyzer"]
+    depends_on:
+      redis:
+        condition: service_healthy
+      collector:
+        # With REQUIRE_HISTORY=true collector becomes healthy only after a
+        # complete Desktop archive import or initial MTProto backfill. This
+        # prevents false "not a duplicate" answers from an incomplete catalog.
+        condition: service_healthy
+    environment:
+      REDIS_URL: redis://redis:6379/0
+      CONTENT_DIR: /data/content
+      TELEGRAM_SESSION_FILE: /data/session/user.json
+      HEALTH_ADDR: :8081
+      GOMAXPROCS: "1"
+      GOMEMLIMIT: 160MiB
+    volumes:
+      - ${CONTENT_DATA_PATH:-./data/content}:/data/content:ro
+    healthcheck:
+      test: ["CMD", "/app/teleboyankeeper", "healthcheck", "http://127.0.0.1:8081/healthz"]
+      interval: 30s
+      timeout: 25s
+      retries: 3
+      start_period: 45s
+    mem_limit: 224m
+    cpus: 0.25
+
+  auth:
+    <<: *app
+    profiles: ["tools"]
+    command: ["auth"]
+    restart: "no"
+    stdin_open: true
+    tty: true
+    volumes:
+      - ${SESSION_DATA_PATH:-./data/session}:/data/session
+    mem_limit: 192m
+    cpus: 0.25
+
+  importer:
+    <<: *app
+    profiles: ["tools"]
+    command: ["import-export"]
+    restart: "no"
+    # Archive import does not need or receive TELEGRAM_BOT_TOKEN.
+    env_file: []
+    depends_on:
+      redis:
+        condition: service_healthy
+    environment:
+      TARGET_CHANNEL_ID: ${TARGET_CHANNEL_ID}
+      REDIS_URL: redis://redis:6379/0
+      CONTENT_DIR: /data/content
+      TELEGRAM_EXPORT_PATH: /import/export
+      ARCHIVE_ALL_DATES_CONFIRMED: ${ARCHIVE_ALL_DATES_CONFIRMED:-false}
+      MAX_DOWNLOAD_BYTES: ${MAX_DOWNLOAD_BYTES:-20MiB}
+      MAX_IMPORT_IMAGE_BYTES: ${MAX_IMPORT_IMAGE_BYTES:-64MiB}
+      MAX_EXPORT_JSON_BYTES: ${MAX_EXPORT_JSON_BYTES:-8GiB}
+      MAX_IMAGE_PIXELS: ${MAX_IMAGE_PIXELS:-8000000}
+      GOMAXPROCS: "1"
+      GOMEMLIMIT: 240MiB
+    volumes:
+      - ${CONTENT_DATA_PATH:-./data/content}:/data/content
+      - ${EXPORT_DATA_PATH:-./export}:/import/export:ro
+    mem_limit: 320m
+    # Import runs while collector/analyzer are stopped; with Redis this keeps
+    # the active stack at the requested 0.50 CPU while shortening backfill.
+    cpus: 0.45

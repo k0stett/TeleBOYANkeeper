@@ -6,6 +6,7 @@ require (
 	github.com/gotd/td v0.159.0
 	github.com/redis/go-redis/v9 v9.21.0
 	golang.org/x/image v0.43.0
+	golang.org/x/net v0.56.0
 	golang.org/x/term v0.44.0
 )
 
@@ -42,7 +43,6 @@ require (
 	golang.org/x/crypto v0.53.0 // indirect
 	golang.org/x/exp v0.0.0-20230725093048-515e97ebf090 // indirect
 	golang.org/x/mod v0.37.0 // indirect
-	golang.org/x/net v0.56.0 // indirect
 	golang.org/x/sync v0.21.0 // indirect
 	golang.org/x/sys v0.46.0 // indirect
 	golang.org/x/text v0.38.0 // indirect

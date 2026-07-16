@@ -1,4 +1,4 @@
-VERSION ?= 1.0.0
+VERSION ?= 1.1.0
 PACKAGES := ./cmd/... ./internal/...
 
 .PHONY: build test vet fmt compose-config vendor release

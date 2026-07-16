@@ -21,6 +21,7 @@ import (
 	"github.com/k0stett/teleboyankeeper/internal/history"
 	"github.com/k0stett/teleboyankeeper/internal/importer"
 	"github.com/k0stett/teleboyankeeper/internal/netx"
+	"github.com/k0stett/teleboyankeeper/internal/publicpost"
 	"github.com/k0stett/teleboyankeeper/internal/store"
 )
 
@@ -105,7 +106,23 @@ func runAnalyzer(logger *slog.Logger) error {
 		return err
 	}
 	defer data.Close()
-	service, err := analyzer.New(cfg, bot, data, content.New(cfg.ContentDir), logger)
+	postHTTP, err := netx.NewHTTPClient(netx.Config{
+		ProxyURL:              cfg.ProxyURL,
+		DialTimeout:           cfg.HTTPTimeout,
+		TLSHandshakeTimeout:   cfg.HTTPTimeout,
+		ResponseHeaderTimeout: cfg.HTTPTimeout,
+		RequestTimeout:        cfg.HTTPTimeout,
+	})
+	if err != nil {
+		return err
+	}
+	posts, err := publicpost.New(publicpost.Config{
+		HTTPClient: postHTTP, RequestTimeout: cfg.HTTPTimeout,
+	})
+	if err != nil {
+		return err
+	}
+	service, err := analyzer.New(cfg, bot, data, content.New(cfg.ContentDir), posts, logger)
 	if err != nil {
 		return err
 	}

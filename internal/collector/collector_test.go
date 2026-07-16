@@ -124,3 +124,61 @@ func TestClassifyImageRequest(t *testing.T) {
 		})
 	}
 }
+
+func TestBuildImageRequestJob(t *testing.T) {
+	t.Parallel()
+	route := imageRequestRoute{Source: store.DMSourceChannelDirectMessages, TopicID: 17}
+	message := func() *botapi.Message {
+		return &botapi.Message{
+			MessageID: 91,
+			Chat:      botapi.Chat{ID: -2_001_234_567_890, IsDirectMessages: true},
+		}
+	}
+
+	t.Run("Telegram photo takes priority over link", func(t *testing.T) {
+		m := message()
+		m.Text = "https://t.me/example_channel/12345"
+		m.Photo = []botapi.PhotoSize{{FileID: "small", Width: 10, Height: 10}, {FileID: "large", FileUniqueID: "unique", Width: 100, Height: 100}}
+		job, ok := buildImageRequestJob(123, m, route)
+		if !ok || job.FileID != "large" || job.FileUniqueID != "unique" || job.PublicPostUsername != "" || job.PublicPostMessageID != 0 {
+			t.Fatalf("job = %#v, %v", job, ok)
+		}
+	})
+
+	t.Run("public post in text", func(t *testing.T) {
+		m := message()
+		m.Text = "Проверить: https://t.me/example_channel/12345"
+		job, ok := buildImageRequestJob(123, m, route)
+		if !ok || job.FileID != "" || job.PublicPostUsername != "example_channel" || job.PublicPostMessageID != 12345 {
+			t.Fatalf("job = %#v, %v", job, ok)
+		}
+		if job.JobID != "message:-2001234567890:91" || job.UpdateID != 123 || job.TopicID != 17 {
+			t.Fatalf("job routing = %#v", job)
+		}
+	})
+
+	t.Run("public post in caption", func(t *testing.T) {
+		m := message()
+		m.Caption = "https://telegram.me/Example_Channel/42?single"
+		job, ok := buildImageRequestJob(124, m, route)
+		if !ok || job.PublicPostUsername != "example_channel" || job.PublicPostMessageID != 42 {
+			t.Fatalf("job = %#v, %v", job, ok)
+		}
+	})
+
+	t.Run("ambiguous links are ignored", func(t *testing.T) {
+		m := message()
+		m.Text = "https://t.me/example_channel/12345 https://t.me/other_channel/7"
+		if job, ok := buildImageRequestJob(125, m, route); ok {
+			t.Fatalf("ambiguous job = %#v", job)
+		}
+	})
+
+	t.Run("unsupported content is ignored", func(t *testing.T) {
+		m := message()
+		m.Text = "https://example.com/image.jpg"
+		if job, ok := buildImageRequestJob(126, m, route); ok {
+			t.Fatalf("unsupported job = %#v", job)
+		}
+	})
+}

@@ -51,8 +51,29 @@ func TestDMJobRoundTrip(t *testing.T) {
 	}
 }
 
+func TestPublicPostDMJobRoundTrip(t *testing.T) {
+	want := DMJob{
+		JobID: "message:-2001:77", UpdateID: 43, ChatID: -2001, MessageID: 77,
+		Source: DMSourceChannelDirectMessages, TopicID: 12,
+		PublicPostUsername: "example_channel", PublicPostMessageID: 12345,
+		Attempts: 1,
+	}
+	raw, err := encodeDMJob(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := decodeDMJob(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got.raw = ""
+	if !reflect.DeepEqual(*got, want) {
+		t.Fatalf("round trip mismatch:\n got: %#v\nwant: %#v", *got, want)
+	}
+}
+
 func TestNormalizeDMJobDerivesStableID(t *testing.T) {
-	job, err := normalizeDMJob(DMJob{UpdateID: 123})
+	job, err := normalizeDMJob(DMJob{UpdateID: 123, FileID: "file"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -60,12 +81,36 @@ func TestNormalizeDMJobDerivesStableID(t *testing.T) {
 		t.Fatalf("derived ID = %q, want update:123", job.JobID)
 	}
 
-	job, err = normalizeDMJob(DMJob{ChatID: -1001, MessageID: 55})
+	job, err = normalizeDMJob(DMJob{ChatID: -1001, MessageID: 55, FileID: "file"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if job.JobID != "message:-1001:55" {
 		t.Fatalf("derived ID = %q, want message:-1001:55", job.JobID)
+	}
+}
+
+func TestNormalizeDMJobRequiresExactlyOneCompleteInput(t *testing.T) {
+	valid := []DMJob{
+		{UpdateID: 1, FileID: "file"},
+		{UpdateID: 2, PublicPostUsername: "example_channel", PublicPostMessageID: 42},
+	}
+	for _, job := range valid {
+		if _, err := normalizeDMJob(job); err != nil {
+			t.Fatalf("valid job %#v rejected: %v", job, err)
+		}
+	}
+	invalid := []DMJob{
+		{UpdateID: 3},
+		{UpdateID: 4, FileID: "file", PublicPostUsername: "example_channel", PublicPostMessageID: 42},
+		{UpdateID: 5, PublicPostUsername: "example_channel"},
+		{UpdateID: 6, PublicPostMessageID: 42},
+		{UpdateID: 7, PublicPostUsername: "example_channel", PublicPostMessageID: -1},
+	}
+	for _, job := range invalid {
+		if got, err := normalizeDMJob(job); err == nil {
+			t.Fatalf("invalid job %#v normalized to %#v", job, got)
+		}
 	}
 }
 

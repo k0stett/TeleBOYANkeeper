@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"image"
 	"image/color"
 	"io"
@@ -20,7 +21,9 @@ import (
 	"github.com/k0stett/teleboyankeeper/internal/config"
 	"github.com/k0stett/teleboyankeeper/internal/content"
 	"github.com/k0stett/teleboyankeeper/internal/imageproc"
+	"github.com/k0stett/teleboyankeeper/internal/publicpost"
 	"github.com/k0stett/teleboyankeeper/internal/store"
+	"github.com/k0stett/teleboyankeeper/internal/workerr"
 )
 
 func TestFindMatchExactChoosesOldest(t *testing.T) {
@@ -122,6 +125,80 @@ func TestDebugDMResultLogIsOptInAndDoesNotExposeFileID(t *testing.T) {
 	}
 	if strings.Contains(logLine, job.FileID) {
 		t.Fatalf("diagnostic log exposed Telegram file_id: %s", logLine)
+	}
+	output.Reset()
+	linkedJob := &store.DMJob{
+		MessageID: 78, PublicPostUsername: "private_channel_name", PublicPostMessageID: 123,
+	}
+	a.logDMResult(linkedJob, result, 12*time.Millisecond)
+	if linkedLog := output.String(); strings.Contains(linkedLog, linkedJob.PublicPostUsername) || strings.Contains(linkedLog, "public_post_message_id") {
+		t.Fatalf("diagnostic log exposed a public-post reference: %s", linkedLog)
+	}
+}
+
+func TestValidateJobInput(t *testing.T) {
+	t.Parallel()
+	tests := []struct {
+		name      string
+		job       *store.DMJob
+		wantError bool
+	}{
+		{name: "Telegram file", job: &store.DMJob{FileID: "file"}},
+		{name: "public post", job: &store.DMJob{PublicPostUsername: "example_channel", PublicPostMessageID: 42}},
+		{name: "missing", job: &store.DMJob{}, wantError: true},
+		{name: "both", job: &store.DMJob{FileID: "file", PublicPostUsername: "example_channel", PublicPostMessageID: 42}, wantError: true},
+		{name: "partial username", job: &store.DMJob{PublicPostUsername: "example_channel"}, wantError: true},
+		{name: "partial ID", job: &store.DMJob{PublicPostMessageID: 42}, wantError: true},
+		{name: "invalid username", job: &store.DMJob{PublicPostUsername: "x", PublicPostMessageID: 42}, wantError: true},
+		{name: "nil", wantError: true},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			err := validateJobInput(test.job)
+			if (err != nil) != test.wantError {
+				t.Fatalf("error = %v, wantError = %v", err, test.wantError)
+			}
+		})
+	}
+}
+
+func TestLoadRequestImageFromPublicPost(t *testing.T) {
+	t.Parallel()
+	a := testAnalyzer(t)
+	fetcher := &fakePublicPostFetcher{data: []byte("image"), found: true}
+	a.publicPosts = fetcher
+	job := &store.DMJob{PublicPostUsername: "example_channel", PublicPostMessageID: 42}
+	data, found, err := a.loadRequestImage(context.Background(), job)
+	if err != nil || !found || string(data) != "image" {
+		t.Fatalf("loadRequestImage() = %q, %v, %v", data, found, err)
+	}
+	if fetcher.calls != 1 || fetcher.ref != (publicpost.Ref{Username: "example_channel", MessageID: 42}) || fetcher.limit != a.config.MaxDownloadBytes {
+		t.Fatalf("fetcher = %#v", fetcher)
+	}
+
+	fetcher.data, fetcher.found = nil, false
+	data, found, err = a.loadRequestImage(context.Background(), job)
+	if err != nil || found || data != nil {
+		t.Fatalf("no-photo load = %v, %v, %v", data, found, err)
+	}
+}
+
+func TestLoadRequestImageClassifiesPublicPostErrors(t *testing.T) {
+	t.Parallel()
+	a := testAnalyzer(t)
+	job := &store.DMJob{PublicPostUsername: "example_channel", PublicPostMessageID: 42}
+
+	a.publicPosts = &fakePublicPostFetcher{err: errors.New("temporary")}
+	_, _, err := a.loadRequestImage(context.Background(), job)
+	var permanentErr *permanentError
+	if err == nil || errors.As(err, &permanentErr) {
+		t.Fatalf("temporary error = %v, want retryable", err)
+	}
+
+	a.publicPosts = &fakePublicPostFetcher{err: workerr.Permanent(errors.New("bad post"))}
+	_, _, err = a.loadRequestImage(context.Background(), job)
+	if err == nil || !errors.As(err, &permanentErr) {
+		t.Fatalf("permanent error = %v, want analyzer permanent", err)
 	}
 }
 
@@ -252,11 +329,28 @@ func testAnalyzer(t *testing.T) *Analyzer {
 			PHashThreshold: 10, DHashThreshold: 14, SimilarityThreshold: 0.92, CandidateLimit: 32,
 		},
 		content:               content.New(t.TempDir()),
+		publicPosts:           &fakePublicPostFetcher{},
 		catalog:               catalog.New(),
 		logger:                slog.New(slog.NewTextHandler(io.Discard, nil)),
 		validatedDMChats:      make(map[int64]bool),
 		validatedPrivateChats: make(map[int64]bool),
 	}
+}
+
+type fakePublicPostFetcher struct {
+	data  []byte
+	found bool
+	err   error
+	calls int
+	ref   publicpost.Ref
+	limit int64
+}
+
+func (f *fakePublicPostFetcher) DownloadImage(_ context.Context, ref publicpost.Ref, limit int64) ([]byte, bool, error) {
+	f.calls++
+	f.ref = ref
+	f.limit = limit
+	return f.data, f.found, f.err
 }
 
 func processedPattern(t *testing.T, alter bool) *imageproc.Processed {

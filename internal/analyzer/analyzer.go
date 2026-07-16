@@ -16,24 +16,31 @@ import (
 	"github.com/k0stett/teleboyankeeper/internal/health"
 	"github.com/k0stett/teleboyankeeper/internal/imageproc"
 	"github.com/k0stett/teleboyankeeper/internal/netx"
+	"github.com/k0stett/teleboyankeeper/internal/publicpost"
 	"github.com/k0stett/teleboyankeeper/internal/store"
+	"github.com/k0stett/teleboyankeeper/internal/workerr"
 )
 
 const successMessage = "Проверка боянометром пройдена успешно."
 
 type Analyzer struct {
-	config  config.Config
-	bot     *botapi.Client
-	store   *store.Store
-	content *content.Repository
-	catalog *catalog.Catalog
-	monitor *health.Monitor
-	logger  *slog.Logger
+	config      config.Config
+	bot         *botapi.Client
+	store       *store.Store
+	content     *content.Repository
+	publicPosts publicPostFetcher
+	catalog     *catalog.Catalog
+	monitor     *health.Monitor
+	logger      *slog.Logger
 
 	catalogGeneration atomic.Int64
 
 	validatedDMChats      map[int64]bool
 	validatedPrivateChats map[int64]bool
+}
+
+type publicPostFetcher interface {
+	DownloadImage(context.Context, publicpost.Ref, int64) ([]byte, bool, error)
 }
 
 type matchResult struct {
@@ -49,15 +56,15 @@ type matchResult struct {
 	HasBest            bool
 }
 
-func New(cfg config.Config, bot *botapi.Client, data *store.Store, files *content.Repository, logger *slog.Logger) (*Analyzer, error) {
-	if bot == nil || data == nil || files == nil {
+func New(cfg config.Config, bot *botapi.Client, data *store.Store, files *content.Repository, posts publicPostFetcher, logger *slog.Logger) (*Analyzer, error) {
+	if bot == nil || data == nil || files == nil || posts == nil {
 		return nil, errors.New("analyzer dependencies are incomplete")
 	}
 	if logger == nil {
 		logger = slog.Default()
 	}
 	a := &Analyzer{
-		config: cfg, bot: bot, store: data, content: files,
+		config: cfg, bot: bot, store: data, content: files, publicPosts: posts,
 		catalog: catalog.New(), logger: logger,
 		validatedDMChats: make(map[int64]bool), validatedPrivateChats: make(map[int64]bool),
 	}
@@ -87,10 +94,10 @@ func New(cfg config.Config, bot *botapi.Client, data *store.Store, files *conten
 			return nil
 		}})
 	}
-	// A single download may legitimately occupy the worker until the Bot API
-	// timeout expires. Keep the heartbeat bound above that deadline so Docker
-	// does not report a healthy but busy analyzer as stalled.
-	workerMaxAge := cfg.HTTPTimeout + 2*cfg.BotPollTimeout + 30*time.Second
+	// A public-post request may sequentially fetch the widget, fetch its CDN
+	// image and call sendMessage. Keep the heartbeat above those three HTTP
+	// deadlines so Docker does not report a healthy but busy worker as stalled.
+	workerMaxAge := 3*cfg.HTTPTimeout + 2*cfg.BotPollTimeout + 30*time.Second
 	a.monitor.AddChecks(a.monitor.HeartbeatCheck(workerMaxAge))
 	return a, nil
 }
@@ -253,12 +260,12 @@ func (a *Analyzer) work(ctx context.Context) error {
 			if deadErr := a.store.DeadLetter(ctx, job, err.Error()); deadErr != nil {
 				return errors.Join(err, deadErr)
 			}
-			a.logger.Error("DM image moved to dead letter", "job_id", job.JobID, "error", err)
+			a.logger.Error("image request moved to dead letter", "job_id", job.JobID, "error", err)
 			continue
 		}
 
 		delay := min(time.Duration(1<<min(job.Attempts, 5))*time.Second, 30*time.Second)
-		a.logger.Warn("DM image processing will be retried", "job_id", job.JobID, "error", err, "retry_in", delay)
+		a.logger.Warn("image request processing will be retried", "job_id", job.JobID, "error", err, "retry_in", delay)
 		timer := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
@@ -277,24 +284,28 @@ func (a *Analyzer) processJob(ctx context.Context, job *store.DMJob) error {
 	if err := a.waitForCatalogReady(ctx); err != nil {
 		return err
 	}
-	if job.ChatID == 0 || job.MessageID <= 0 || job.FileID == "" {
+	if job.ChatID == 0 || job.MessageID <= 0 {
 		return permanent("invalid durable DM job")
+	}
+	if err := validateJobInput(job); err != nil {
+		return err
 	}
 	if err := a.validateImageRequest(ctx, job); err != nil {
 		return err
 	}
-	data, err := a.bot.DownloadFile(ctx, job.FileID, a.config.MaxDownloadBytes)
+	data, found, err := a.loadRequestImage(ctx, job)
 	if err != nil {
-		if botapi.IsPermanentFileError(err) {
-			return permanent("download DM image: %v", err)
-		}
-		return fmt.Errorf("download DM image: %w", err)
+		return err
+	}
+	if !found {
+		a.logSkippedPublicPost(job)
+		return nil
 	}
 	query, err := imageproc.ProcessBytes(data, imageproc.Limits{
 		MaxBytes: a.config.MaxDownloadBytes, MaxPixels: uint64(a.config.MaxImagePixels),
 	})
 	if err != nil {
-		return permanent("decode DM image: %v", err)
+		return permanent("decode image request: %v", err)
 	}
 
 	text, result, err := a.stableReplyText(ctx, query)
@@ -315,6 +326,48 @@ func (a *Analyzer) processJob(ctx context.Context, job *store.DMJob) error {
 	}
 	a.logDMResult(job, result, time.Since(started))
 	return nil
+}
+
+func validateJobInput(job *store.DMJob) error {
+	if job == nil {
+		return permanent("image request job is nil")
+	}
+	publicPostSet := job.PublicPostUsername != "" || job.PublicPostMessageID != 0
+	if (job.FileID != "") == publicPostSet {
+		return permanent("image request must have exactly one input")
+	}
+	if publicPostSet {
+		ref := publicpost.Ref{Username: job.PublicPostUsername, MessageID: job.PublicPostMessageID}
+		if err := ref.Validate(); err != nil {
+			return permanent("invalid public Telegram post reference: %v", err)
+		}
+	}
+	return nil
+}
+
+func (a *Analyzer) loadRequestImage(ctx context.Context, job *store.DMJob) ([]byte, bool, error) {
+	if job.FileID != "" {
+		data, err := a.bot.DownloadFile(ctx, job.FileID, a.config.MaxDownloadBytes)
+		if err != nil {
+			if botapi.IsPermanentFileError(err) {
+				return nil, false, permanent("download Telegram image: %v", err)
+			}
+			return nil, false, fmt.Errorf("download Telegram image: %w", err)
+		}
+		return data, true, nil
+	}
+	if a.publicPosts == nil {
+		return nil, false, permanent("public Telegram post fetcher is unavailable")
+	}
+	ref := publicpost.Ref{Username: job.PublicPostUsername, MessageID: job.PublicPostMessageID}
+	data, found, err := a.publicPosts.DownloadImage(ctx, ref, a.config.MaxDownloadBytes)
+	if err != nil {
+		if workerr.IsPermanent(err) {
+			return nil, false, permanent("download public Telegram post image: %v", err)
+		}
+		return nil, false, fmt.Errorf("download public Telegram post image: %w", err)
+	}
+	return data, found, nil
 }
 
 func (a *Analyzer) validateImageRequest(ctx context.Context, job *store.DMJob) error {
@@ -527,6 +580,7 @@ func (a *Analyzer) logDMResult(job *store.DMJob, result matchResult, elapsed tim
 	attrs := []any{
 		"dm_message_id", job.MessageID,
 		"source", jobSourceName(job),
+		"input", jobInputName(job),
 		"attempt", job.Attempts + 1,
 		"result", resultName,
 		"reason", result.Reason,
@@ -572,6 +626,26 @@ func (a *Analyzer) logDMResult(job *store.DMJob, result matchResult, elapsed tim
 		)
 	}
 	a.logger.Debug("DM image analyzed", attrs...)
+}
+
+func (a *Analyzer) logSkippedPublicPost(job *store.DMJob) {
+	if !a.config.Debug {
+		return
+	}
+	a.logger.Debug("public Telegram post skipped",
+		"dm_message_id", job.MessageID,
+		"source", jobSourceName(job),
+		"input", jobInputName(job),
+		"attempt", job.Attempts+1,
+		"reason", "no_static_photo",
+	)
+}
+
+func jobInputName(job *store.DMJob) string {
+	if job != nil && job.PublicPostUsername != "" {
+		return "public_post"
+	}
+	return "telegram_file"
 }
 
 func jobSourceName(job *store.DMJob) string {

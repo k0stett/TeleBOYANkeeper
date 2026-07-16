@@ -15,6 +15,7 @@ import (
 	"github.com/k0stett/teleboyankeeper/internal/history"
 	"github.com/k0stett/teleboyankeeper/internal/imageproc"
 	"github.com/k0stett/teleboyankeeper/internal/netx"
+	"github.com/k0stett/teleboyankeeper/internal/publicpost"
 	"github.com/k0stett/teleboyankeeper/internal/store"
 	"github.com/k0stett/teleboyankeeper/internal/workerr"
 )
@@ -284,26 +285,42 @@ func (c *Collector) processUpdate(ctx context.Context, update botapi.Update) err
 	if !allowed {
 		return nil
 	}
-	fileID, uniqueID, mimeType, ok := message.ImageFile()
+	job, ok := buildImageRequestJob(update.UpdateID, message, route)
 	if !ok {
 		return nil
 	}
+	_, err := c.store.EnqueueDM(ctx, job)
+	return err
+}
+
+func buildImageRequestJob(updateID int64, message *botapi.Message, route imageRequestRoute) (store.DMJob, bool) {
+	if message == nil {
+		return store.DMJob{}, false
+	}
 	job := store.DMJob{
 		JobID:           fmt.Sprintf("message:%d:%d", message.Chat.ID, message.MessageID),
-		UpdateID:        update.UpdateID,
+		UpdateID:        updateID,
 		Source:          route.Source,
 		SenderUserID:    route.SenderUserID,
 		ChatID:          message.Chat.ID,
 		MessageID:       message.MessageID,
 		TopicID:         route.TopicID,
 		MessageThreadID: route.MessageThreadID,
-		FileID:          fileID,
-		FileUniqueID:    uniqueID,
-		MIMEType:        mimeType,
 		MediaGroupID:    message.MediaGroupID,
 	}
-	_, err := c.store.EnqueueDM(ctx, job)
-	return err
+	if fileID, uniqueID, mimeType, ok := message.ImageFile(); ok {
+		job.FileID = fileID
+		job.FileUniqueID = uniqueID
+		job.MIMEType = mimeType
+		return job, true
+	}
+	ref, ok := publicpost.FindOne(message.Text, message.Caption)
+	if !ok {
+		return store.DMJob{}, false
+	}
+	job.PublicPostUsername = ref.Username
+	job.PublicPostMessageID = ref.MessageID
+	return job, true
 }
 
 type imageRequestRoute struct {

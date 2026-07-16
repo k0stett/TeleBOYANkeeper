@@ -27,22 +27,26 @@ const (
 )
 
 // DMJob is one image-bearing request from Channel Direct Messages or the
-// allowlisted owner's private bot chat. The unexported raw field is a durable
-// lease token populated by TakeDM and used by Ack/Retry/DeadLetter.
+// allowlisted owner's private bot chat. Exactly one input is present: either a
+// Bot API FileID or a normalized public Telegram post reference. The
+// unexported raw field is a durable lease token populated by TakeDM and used by
+// Ack/Retry/DeadLetter.
 type DMJob struct {
-	JobID           string   `json:"job_id"`
-	UpdateID        int64    `json:"update_id"`
-	Source          DMSource `json:"source,omitempty"`
-	SenderUserID    int64    `json:"sender_user_id,omitempty"`
-	ChatID          int64    `json:"chat_id"`
-	MessageID       int64    `json:"message_id"`
-	TopicID         int64    `json:"topic_id,omitempty"`
-	MessageThreadID int64    `json:"message_thread_id,omitempty"`
-	FileID          string   `json:"file_id"`
-	FileUniqueID    string   `json:"file_unique_id,omitempty"`
-	MIMEType        string   `json:"mime_type,omitempty"`
-	MediaGroupID    string   `json:"media_group_id,omitempty"`
-	Attempts        int      `json:"attempts"`
+	JobID               string   `json:"job_id"`
+	UpdateID            int64    `json:"update_id"`
+	Source              DMSource `json:"source,omitempty"`
+	SenderUserID        int64    `json:"sender_user_id,omitempty"`
+	ChatID              int64    `json:"chat_id"`
+	MessageID           int64    `json:"message_id"`
+	TopicID             int64    `json:"topic_id,omitempty"`
+	MessageThreadID     int64    `json:"message_thread_id,omitempty"`
+	FileID              string   `json:"file_id,omitempty"`
+	FileUniqueID        string   `json:"file_unique_id,omitempty"`
+	MIMEType            string   `json:"mime_type,omitempty"`
+	MediaGroupID        string   `json:"media_group_id,omitempty"`
+	PublicPostUsername  string   `json:"public_post_username,omitempty"`
+	PublicPostMessageID int64    `json:"public_post_message_id,omitempty"`
+	Attempts            int      `json:"attempts"`
 
 	raw string
 }
@@ -68,6 +72,13 @@ func normalizeDMJob(job DMJob) (DMJob, error) {
 	}
 	if job.Attempts < 0 {
 		return DMJob{}, errors.New("DM job attempts cannot be negative")
+	}
+	publicPostSet := job.PublicPostUsername != "" || job.PublicPostMessageID != 0
+	if publicPostSet && (job.PublicPostUsername == "" || job.PublicPostMessageID <= 0) {
+		return DMJob{}, errors.New("DM job has an incomplete public-post reference")
+	}
+	if (job.FileID != "") == publicPostSet {
+		return DMJob{}, errors.New("DM job must have exactly one image input")
 	}
 	return job, nil
 }
